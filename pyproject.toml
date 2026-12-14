@@ -1,0 +1,50 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "grantpipe"
+version = "0.1.0"
+description = "Reproducible, polite, offline-first ETL pipeline for public grant and funding opportunity listings."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "httpx==0.29.0",
+    "beautifulsoup4==4.15.0",
+    "lxml==6.2.1",
+    "pydantic==2.14.4",
+    "rapidfuzz==3.14.7",
+    "pandas==3.1.2",
+    "typer==0.29.3",
+    "fastapi==0.168.0",
+    "uvicorn==0.57.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest==9.2.0",
+    "pytest-cov==7.1.0",
+    "ruff==0.17.7",
+]
+
+[project.scripts]
+grantpipe = "grantpipe.cli:app"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "B", "UP"]
+ignore = ["B008"]
+
+[tool.ruff.lint.per-file-ignores]
+"src/grantpipe/fixtures.py" = ["E501"]
