@@ -248,3 +248,57 @@ class FixtureRegistry:
             return httpx.Response(route.status_code, text=route.body, headers=headers)
 
         return httpx.MockTransport(handler)
+
+
+TRICKY_FIXTURE_PAGES: dict[str, str] = {
+    "https://tricky-nested.fixture.local/page/1": """<!DOCTYPE html>
+<html><body>
+  <table class="outer-grants">
+    <tr class="grant-row">
+      <td>
+        <a href="/grants/coastal-resilience">Coastal Resilience Fund</a>
+        <table class="inner-meta">
+          <tr><th>Funder</th><td>Oceanic Trust</td></tr>
+          <tr><th>Award</th><td>$75,000</td></tr>
+          <tr><th>Deadline</th><td>2027-03-15</td></tr>
+        </table>
+      </td>
+    </tr>
+    <tr class="grant-row">
+      <td>
+        <a href="/grants/unlabeled-grid">Microgrid Unlabeled Grant</a>
+        <table class="inner-meta">
+          <tr><td>Energy Foundation</td><td>EUR 40,000</td><td>2027-05-01</td></tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+  <nav><a rel="next" href="/page/2">Next</a></nav>
+</body></html>
+""",
+    "https://tricky-jsonld.fixture.local/calls": """<!DOCTYPE html>
+<html><head>
+<script type="application/ld+json">
+{"@context": "https://schema.org", "@type": "MonetaryGrant", "name": "JSON-LD Clean Air Fellowship", "url": "/grants/clean-air", "funder": {"@type": "Organization", "name": "Nordic Air Council"}, "amount": {"value": 60000, "currency": "EUR"}, "applicationDeadline": "2027-08-20"}
+</script>
+</head><body>
+  <div class="fallback-card">
+    <a href="/grants/fallback-solar">Solar Storage Fallback</a>
+    <span class="funder">Solar Alliance</span>
+  </div>
+</body></html>
+""",
+    "https://tricky-missing.fixture.local/list": """<!DOCTYPE html>
+<html><body>
+  <div class="card">
+    <a href="/grants/bio-data">Open Bio Data Grant</a>
+    <span>Bio Trust</span>
+    <span class="deadline">2027-09-10</span>
+  </div>
+  <div class="card">
+    <span class="title-no-link">Broken Card Without Link</span>
+    <span class="funder">Unknown Funder</span>
+  </div>
+</body></html>
+""",
+}
