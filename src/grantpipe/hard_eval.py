@@ -12,7 +12,13 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import Any
 
-from grantpipe.dedup import _blocking_keys, deduplicate_grants
+from grantpipe.dedup import (
+    _blocking_keys,
+    blocking_keys_v2,
+    deduplicate_grants,
+    deduplicate_grants_v1,
+    deduplicate_grants_v2,
+)
 from grantpipe.models import NormalizedGrant
 
 _ABBREVS: list[tuple[str, str]] = [
@@ -318,9 +324,78 @@ def compute_blocking_stats(dataset: HardDedupDataset) -> dict[str, Any]:
     }
 
 
+def cluster_f1_bootstrap_ci(
+    cluster_ids: list[str],
+    true_pairs: set[tuple[int, int]],
+    pred_pairs: set[tuple[int, int]],
+    n_boot: int = 1000,
+    seed: int = 42,
+) -> list[float]:
+    """Cluster-level bootstrap 95% CI for pairwise F1 (unbiased, preserves multiplicity)."""
+    unique_clusters = sorted(set(cluster_ids))
+    if not unique_clusters or not true_pairs:
+        return [0.0, 0.0]
+
+    tp_by_c: dict[str, float] = defaultdict(float)
+    fn_by_c: dict[str, float] = defaultdict(float)
+    fp_by_c: dict[str, float] = defaultdict(float)
+
+    for i, j in true_pairs:
+        c = cluster_ids[i]
+        if (i, j) in pred_pairs:
+            tp_by_c[c] += 1.0
+        else:
+            fn_by_c[c] += 1.0
+    for i, j in pred_pairs - true_pairs:
+        fp_by_c[cluster_ids[i]] += 0.5
+        fp_by_c[cluster_ids[j]] += 0.5
+
+    rng = random.Random(seed)
+    m = len(unique_clusters)
+    boots: list[float] = []
+    for _ in range(n_boot):
+        s_tp = s_fn = s_fp = 0.0
+        for _ in range(m):
+            c = unique_clusters[rng.randrange(m)]
+            s_tp += tp_by_c[c]
+            s_fn += fn_by_c[c]
+            s_fp += fp_by_c[c]
+        p = s_tp / (s_tp + s_fp) if (s_tp + s_fp) > 0 else 0.0
+        r = s_tp / (s_tp + s_fn) if (s_tp + s_fn) > 0 else 0.0
+        boots.append((2.0 * p * r / (p + r)) if (p + r) > 0 else 0.0)
+    boots.sort()
+    return [
+        round(boots[int(0.025 * n_boot)], 4),
+        round(boots[min(n_boot - 1, int(0.975 * n_boot))], 4),
+    ]
+
+
 def evaluate_hard_dedup(dataset: HardDedupDataset, threshold: float) -> dict[str, Any]:
     """Evaluate deduplicate_grants on a HardDedupDataset at a given threshold."""
-    _, clusters = deduplicate_grants(dataset.records, fuzzy_threshold=threshold)
+    return evaluate_hard_dedup_version(dataset, threshold=threshold, version="v1")
+
+
+def evaluate_hard_dedup_version(
+    dataset: HardDedupDataset,
+    *,
+    threshold: float,
+    version: str = "v2",
+    review_threshold: float = 0.68,
+) -> dict[str, Any]:
+    """Evaluate v1 or v2 deduplication on a HardDedupDataset."""
+    review_queue_size = 0
+    if version == "v1":
+        thresh = threshold * 100.0 if threshold <= 1.0 else threshold
+        _, clusters = deduplicate_grants_v1(dataset.records, fuzzy_threshold=thresh)
+    else:
+        thresh = threshold / 100.0 if threshold > 1.0 else threshold
+        _, clusters, review_q = deduplicate_grants_v2(
+            dataset.records,
+            merge_threshold=thresh,
+            review_threshold=review_threshold,
+        )
+        review_queue_size = len(review_q)
+
     url_to_idx = {g.canonical_url: i for i, g in enumerate(dataset.records)}
 
     pred_pairs: set[tuple[int, int]] = set()
@@ -338,17 +413,7 @@ def evaluate_hard_dedup(dataset: HardDedupDataset, threshold: float) -> dict[str
     recall = tp / (tp + fn) if (tp + fn) else 0.0
     f1 = (2 * precision * recall / (precision + recall)) if (precision + recall) else 0.0
 
-    # Bootstrap F1 over clusters/records
-    rng = random.Random(42)
-    true_list = sorted(true_pairs)
-    f1_boots: list[float] = []
-    if true_list:
-        for _ in range(400):
-            sample_true = {true_list[rng.randrange(len(true_list))] for _ in range(len(true_list))}
-            s_tp = len(pred_pairs & sample_true)
-            s_p = s_tp / (s_tp + fp) if (s_tp + fp) else 0.0
-            s_r = s_tp / len(sample_true) if sample_true else 0.0
-            f1_boots.append((2 * s_p * s_r / (s_p + s_r)) if (s_p + s_r) else 0.0)
+    f1_ci = cluster_f1_bootstrap_ci(dataset.cluster_ids, true_pairs, pred_pairs)
 
     op_totals: dict[str, int] = defaultdict(int)
     op_hits: dict[str, int] = defaultdict(int)
@@ -381,7 +446,8 @@ def evaluate_hard_dedup(dataset: HardDedupDataset, threshold: float) -> dict[str
         "recall": round(recall, 4),
         "recall_ci": wilson_ci(tp, tp + fn),
         "f1": round(f1, 4),
-        "f1_ci": bootstrap_ci(f1_boots) if f1_boots else [0.0, 0.0],
+        "f1_ci": f1_ci,
+        "review_queue_size": review_queue_size,
         "hard_negative_false_merges": hn_false_merges,
         "hard_negative_total": hn_total,
         "hard_negative_false_merge_rate": round(hn_false_merges / max(hn_total, 1), 4),
@@ -608,4 +674,214 @@ def evaluate_tricky_fixtures() -> dict[str, Any]:
         "overall_accuracy": round(correct_fields / max(total_fields, 1), 4),
         "overall_accuracy_ci": wilson_ci(correct_fields, total_fields),
         "per_field": per_field,
+    }
+
+
+_NOISE_OPERATORS_V2 = _NOISE_OPERATORS + [
+    "hyphen_punct",
+    "unicode_norm",
+    "two_digit_year",
+    "amp_vs_and",
+    "funder_reorder",
+]
+
+
+def _apply_noise_v2(
+    title: str,
+    funder: str,
+    deadline: str,
+    operator: str,
+    rng: random.Random,
+) -> tuple[str, str, str, str]:
+    if operator in _NOISE_OPERATORS:
+        return _apply_noise(title, funder, deadline, operator, rng)
+    currency = "USD"
+    if operator == "hyphen_punct":
+        words = title.split()
+        if len(words) >= 3:
+            title = f"{words[0]}-{words[1]}: " + " ".join(words[2:])
+    elif operator == "unicode_norm":
+        title = title.replace("e", "\u00e9", 1).replace(" - ", " \u2013 ")
+    elif operator == "two_digit_year":
+        if "2026" in title:
+            title = title.replace("2026", "'26", 1)
+        else:
+            title = f"{title} '26"
+    elif operator == "amp_vs_and":
+        if " and " in title:
+            title = title.replace(" and ", " & ", 1)
+        else:
+            words = title.split()
+            if len(words) >= 3:
+                title = f"{words[0]} & {words[1]} " + " ".join(words[2:])
+    elif operator == "funder_reorder":
+        parts = funder.split()
+        if len(parts) >= 2:
+            funder = " ".join([parts[-1]] + parts[:-1])
+    return title, funder, deadline, currency
+
+
+def generate_hard_dedup_dataset_v2(
+    *,
+    seed: int = 3030,
+    n_clusters: int = 80,
+    n_hard_negatives: int = 50,
+) -> HardDedupDataset:
+    """Generate TEST v2 dataset with punctuation, unicode, 2-digit year, & and reorder noise."""
+    rng = random.Random(seed)
+    records: list[NormalizedGrant] = []
+    cluster_ids: list[str] = []
+    pair_operators: dict[tuple[int, int], str] = {}
+    hard_negative_pairs: list[tuple[int, int, str]] = []
+
+    for cid in range(n_clusters):
+        topic = _TOPICS[cid % len(_TOPICS)]
+        noun = _NOUNS[(cid // len(_TOPICS)) % len(_NOUNS)]
+        funder = _FUNDER_ALIASES[cid % len(_FUNDER_ALIASES)][0]
+        yr_suffix = " 2026" if (cid % 3 == 0) else ""
+        base_title = f"{topic} {noun} Program{yr_suffix}"
+        base_dl = f"2026-{(cid % 9) + 1:02d}-{(cid % 20) + 5:02d}"
+        op = _NOISE_OPERATORS_V2[cid % len(_NOISE_OPERATORS_V2)]
+        noisy_title, noisy_funder, noisy_dl, noisy_curr = _apply_noise_v2(
+            base_title, funder, base_dl, op, rng
+        )
+        # Ensure original has matching 2026 when operator is two_digit_year
+        if op == "two_digit_year" and "2026" not in base_title:
+            base_title = f"{base_title} 2026"
+
+        i1 = len(records)
+        u1 = f"https://src1-v2.fixture.local/g/{seed}-{cid}"
+        records.append(
+            NormalizedGrant(
+                source="v2_src1",
+                source_url=u1,
+                canonical_url=u1,
+                fetched_at="2026-01-15T00:00:00Z",
+                content_hash=hashlib.sha256(u1.encode()).hexdigest(),
+                title=base_title,
+                funder=funder,
+                description="Synthetic v2 grant A.",
+                amount_min=50000.0,
+                amount_max=200000.0,
+                currency="USD",
+                deadline=base_dl,
+                posted_date="2026-01-01",
+            )
+        )
+        cluster_ids.append(f"dupv2-{cid}")
+
+        i2 = len(records)
+        u2 = f"https://src2-v2.fixture.local/g/{seed}-{cid}"
+        records.append(
+            NormalizedGrant(
+                source="v2_src2",
+                source_url=u2,
+                canonical_url=u2,
+                fetched_at="2026-01-15T00:00:00Z",
+                content_hash=hashlib.sha256(u2.encode()).hexdigest(),
+                title=noisy_title,
+                funder=noisy_funder,
+                description="Synthetic v2 grant B.",
+                amount_min=60000.0,
+                amount_max=180000.0,
+                currency=noisy_curr,
+                deadline=noisy_dl,
+                posted_date="2026-01-01",
+            )
+        )
+        cluster_ids.append(f"dupv2-{cid}")
+        pair_operators[(i1, i2)] = op
+
+    for hid in range(n_hard_negatives):
+        topic = _TOPICS[hid % len(_TOPICS)]
+        funder = _FUNDER_ALIASES[hid % len(_FUNDER_ALIASES)][0]
+        dl = f"2026-{(hid % 9) + 1:02d}-15"
+        kind = ["same_funder_diff_programme", "same_title_diff_year", "templated_year_title"][
+            hid % 3
+        ]
+        if kind == "same_funder_diff_programme":
+            t1 = f"{topic} Research Initiative 2026"
+            t2 = f"{_TOPICS[(hid + 3) % len(_TOPICS)]} Fellowship 2026"
+        elif kind == "same_title_diff_year":
+            t1 = f"{topic} Infrastructure Award 2025"
+            t2 = f"{topic} Infrastructure Award 2026"
+        else:
+            t1 = f"{topic} Track {hid + 1} 2026"
+            t2 = f"{topic} Track {hid + 2} 2026"
+
+        i1 = len(records)
+        u1 = f"https://hn1-v2.fixture.local/g/{seed}-{hid}"
+        records.append(
+            NormalizedGrant(
+                source="v2_hn1",
+                source_url=u1,
+                canonical_url=u1,
+                fetched_at="2026-01-15T00:00:00Z",
+                content_hash=hashlib.sha256(u1.encode()).hexdigest(),
+                title=t1,
+                funder=funder,
+                description="Hard negative v2 A.",
+                deadline=dl,
+                posted_date="2026-01-01",
+            )
+        )
+        cluster_ids.append(f"hnv2-{hid}-a")
+        i2 = len(records)
+        u2 = f"https://hn2-v2.fixture.local/g/{seed}-{hid}"
+        records.append(
+            NormalizedGrant(
+                source="v2_hn2",
+                source_url=u2,
+                canonical_url=u2,
+                fetched_at="2026-01-15T00:00:00Z",
+                content_hash=hashlib.sha256(u2.encode()).hexdigest(),
+                title=t2,
+                funder=funder,
+                description="Hard negative v2 B.",
+                deadline=dl,
+                posted_date="2026-01-01",
+            )
+        )
+        cluster_ids.append(f"hnv2-{hid}-b")
+        hard_negative_pairs.append((i1, i2, kind))
+
+    serialized = json.dumps([r.model_dump(mode="json") for r in records], sort_keys=True)
+    sha256 = hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+    return HardDedupDataset(
+        records=records,
+        cluster_ids=cluster_ids,
+        pair_operators=pair_operators,
+        hard_negative_pairs=hard_negative_pairs,
+        sha256=sha256,
+    )
+
+
+def compute_blocking_stats_v2(dataset: HardDedupDataset) -> dict[str, Any]:
+    """Measure v2 blocking candidate comparisons vs all-pairs and blocking recall."""
+    blocks: dict[str, list[int]] = defaultdict(list)
+    for idx, g in enumerate(dataset.records):
+        for k in blocking_keys_v2(g):
+            blocks[k].append(idx)
+
+    candidate_pairs: set[tuple[int, int]] = set()
+    for idxs in blocks.values():
+        if len(idxs) < 2:
+            continue
+        for i_pos in range(len(idxs)):
+            for j_pos in range(i_pos + 1, len(idxs)):
+                a, b = idxs[i_pos], idxs[j_pos]
+                candidate_pairs.add((a, b) if a < b else (b, a))
+
+    true_pairs = set(dataset.pair_operators.keys())
+    found_in_blocking = sum(1 for p in true_pairs if p in candidate_pairs)
+    n = len(dataset.records)
+    all_pairs = n * (n - 1) // 2
+    return {
+        "n_records": n,
+        "candidate_comparisons": len(candidate_pairs),
+        "all_pairs": all_pairs,
+        "reduction_ratio": round(1.0 - (len(candidate_pairs) / max(all_pairs, 1)), 4),
+        "true_pairs_total": len(true_pairs),
+        "true_pairs_in_blocks": found_in_blocking,
+        "blocking_recall": round(found_in_blocking / max(len(true_pairs), 1), 4),
     }
