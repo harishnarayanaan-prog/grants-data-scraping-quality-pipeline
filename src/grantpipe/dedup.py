@@ -86,6 +86,89 @@ def normalize_funder(text: str) -> str:
     return " ".join(sorted(set(tokens)))
 
 
+def funder_acronym_key(text: str) -> str:
+    """Map multi-word funder names to sorted initials for unseen alias generalization."""
+    norm = normalize_funder(text)
+    tokens = norm.split()
+    if len(tokens) == 1 and len(tokens[0]) <= 6:
+        return tokens[0]
+    initials = "".join(t[0] for t in tokens if t)
+    return initials if len(initials) >= 2 else norm
+
+
+def is_funder_compatible(a_funder: str, b_funder: str) -> tuple[float, bool]:
+    """Compare funders using normalization + DEV alias map + rule-based acronym matching."""
+    nf_a = normalize_funder(a_funder)
+    nf_b = normalize_funder(b_funder)
+    sim = float(fuzz.token_sort_ratio(nf_a, nf_b)) / 100.0
+    if sim >= 0.65:
+        return sim, True
+    # Rule-based acronym match (generalizes to unseen acronyms like NIH, DOE, UNDP)
+    toks_a = [
+        t
+        for t in _norm_for_match(a_funder).split()
+        if t not in _STOPWORDS and t not in _LEGAL_SUFFIXES
+    ]
+    toks_b = [
+        t
+        for t in _norm_for_match(b_funder).split()
+        if t not in _STOPWORDS and t not in _LEGAL_SUFFIXES
+    ]
+    acr_a = "".join(t[0] for t in toks_a) if len(toks_a) > 1 else (toks_a[0] if toks_a else "")
+    acr_b = "".join(t[0] for t in toks_b) if len(toks_b) > 1 else (toks_b[0] if toks_b else "")
+    if acr_a and acr_a == acr_b:
+        return 0.92, True
+    # Also check initials including stopwords (e.g. "National Institutes of Health" -> "nioh"/"nih")
+    all_a = [t for t in _norm_for_match(a_funder).split() if t not in _LEGAL_SUFFIXES]
+    all_b = [t for t in _norm_for_match(b_funder).split() if t not in _LEGAL_SUFFIXES]
+    if (
+        len(all_a) > 1
+        and len(toks_b) == 1
+        and toks_b[0]
+        in (
+            "".join(t[0] for t in all_a),
+            "".join(t[0] for t in all_a if t not in _STOPWORDS),
+        )
+    ):
+        return 0.92, True
+    if (
+        len(all_b) > 1
+        and len(toks_a) == 1
+        and toks_a[0]
+        in (
+            "".join(t[0] for t in all_b),
+            "".join(t[0] for t in all_b if t not in _STOPWORDS),
+        )
+    ):
+        return 0.92, True
+    return sim, False
+
+
+def blocking_keys_v3(grant: NormalizedGrant) -> list[str]:
+    """Compact v3 blocking keys using acronym-normalized funder + sorted-title tokens."""
+    keys: list[str] = []
+    ym = grant.deadline[:7] if grant.deadline and len(grant.deadline) >= 7 else "none"
+    fk = funder_acronym_key(grant.funder)
+    title_tokens = sorted(
+        {
+            t
+            for t in _norm_for_match(grant.title).split()
+            if t not in _STOPWORDS and len(t) > 2 and not t.isdigit()
+        }
+    )
+    if fk and title_tokens:
+        keys.append(f"fk:{fk}|ym:{ym}|t:{title_tokens[0][:3]}")
+    if len(title_tokens) >= 3:
+        keys.append(f"ts3:{'_'.join(title_tokens[:3])}|ym:{ym}")
+    elif len(title_tokens) >= 2:
+        keys.append(f"ts2:{'_'.join(title_tokens[:2])}|ym:{ym}")
+    if len(title_tokens) >= 2:
+        keys.append(f"tp:{title_tokens[0][:4]}_{title_tokens[-1][:4]}|ym:{ym}")
+    if not keys:
+        keys.append(f"d:{grant.deadline or 'none'}")
+    return keys
+
+
 def extract_numeric_tokens(title: str) -> set[str]:
     """Extract numeric/year tokens from a title after 2-digit year normalization."""
     norm = _norm_for_match(title)
@@ -391,6 +474,116 @@ def deduplicate_grants_v2(
                             url_b=grants[b_idx].canonical_url,
                             score=round(score, 4),
                             reason=reason,
+                        )
+                    )
+
+    canonical_grants, clusters = _build_clusters(grants, uf)
+    return canonical_grants, clusters, review_queue
+
+
+def pair_score_v3(
+    a: NormalizedGrant,
+    b: NormalizedGrant,
+    *,
+    date_tolerance_days: int = DEFAULT_DATE_TOLERANCE_DAYS,
+) -> tuple[float, bool, str]:
+    """v3 multi-feature score with unseen acronym generalization and stricter title weighting."""
+    if has_conflicting_numbers(a, b):
+        return 0.0, False, "conflicting_numbers"
+
+    funder_sim, funder_ok = is_funder_compatible(a.funder, b.funder)
+    if not funder_ok:
+        return 0.0, False, "funder_mismatch"
+
+    date_sim, date_ok = _deadline_proximity(a, b, date_tolerance_days)
+    if not date_ok:
+        return 0.0, False, "deadline_mismatch"
+
+    ta = _norm_for_match(a.title)
+    tb = _norm_for_match(b.title)
+    sort_s = float(fuzz.token_sort_ratio(ta, tb)) / 100.0
+    set_s = float(fuzz.token_set_ratio(ta, tb)) / 100.0
+    title_sim = 0.70 * sort_s + 0.30 * set_s
+    amt_sim = _amount_overlap(a, b)
+
+    score = 0.62 * title_sim + 0.20 * funder_sim + 0.13 * date_sim + 0.05 * amt_sim
+    return score, True, "ok"
+
+
+def deduplicate_grants_v3(
+    grants: list[NormalizedGrant],
+    *,
+    merge_threshold: float = 0.86,
+    review_threshold: float = 0.74,
+    date_tolerance_days: int = DEFAULT_DATE_TOLERANCE_DAYS,
+    max_block_size: int = 20,
+) -> tuple[list[NormalizedGrant], list[DedupCluster], list[ReviewPair]]:
+    """v3 deduplication with bounded blocking, unseen-alias generalization, and cost tuning."""
+    if not grants:
+        return [], [], []
+
+    uf = _UnionFind(len(grants))
+    by_url: dict[str, int] = {}
+    for idx, g in enumerate(grants):
+        if g.canonical_url in by_url:
+            uf.union(by_url[g.canonical_url], idx)
+        else:
+            by_url[g.canonical_url] = idx
+
+    # Precompute normalized fields once per record for fast scaling
+    prepped_titles = [_norm_for_match(g.title) for g in grants]
+    prepped_nums = [extract_numeric_tokens(g.title) for g in grants]
+
+    blocks: dict[str, list[int]] = defaultdict(list)
+    for idx, g in enumerate(grants):
+        for key in blocking_keys_v3(g):
+            blocks[key].append(idx)
+
+    seen_pairs: set[tuple[int, int]] = set()
+    review_queue: list[ReviewPair] = []
+    cap = max(2, max_block_size)
+    for indices in blocks.values():
+        m = len(indices)
+        if m < 2:
+            continue
+        for i in range(m):
+            a_idx = indices[i]
+            j_end = min(m, i + cap)
+            for j in range(i + 1, j_end):
+                b_idx = indices[j]
+                pair = (a_idx, b_idx) if a_idx < b_idx else (b_idx, a_idx)
+                if pair in seen_pairs or uf.find(a_idx) == uf.find(b_idx):
+                    continue
+                seen_pairs.add(pair)
+                na, nb = prepped_nums[a_idx], prepped_nums[b_idx]
+                if na and nb and na != nb:
+                    continue
+                ga, gb = grants[a_idx], grants[b_idx]
+                funder_sim, funder_ok = is_funder_compatible(ga.funder, gb.funder)
+                if not funder_ok:
+                    continue
+                date_sim, date_ok = _deadline_proximity(ga, gb, date_tolerance_days)
+                if not date_ok:
+                    continue
+                ta, tb = prepped_titles[a_idx], prepped_titles[b_idx]
+                title_sim = 0.70 * (fuzz.token_sort_ratio(ta, tb) / 100.0) + 0.30 * (
+                    fuzz.token_set_ratio(ta, tb) / 100.0
+                )
+                score = (
+                    0.62 * title_sim
+                    + 0.20 * funder_sim
+                    + 0.13 * date_sim
+                    + 0.05 * _amount_overlap(ga, gb)
+                )
+                if score >= merge_threshold:
+                    uf.union(a_idx, b_idx)
+                elif score >= review_threshold:
+                    review_queue.append(
+                        ReviewPair(
+                            url_a=ga.canonical_url,
+                            url_b=gb.canonical_url,
+                            score=round(score, 4),
+                            reason="borderline",
                         )
                     )
 

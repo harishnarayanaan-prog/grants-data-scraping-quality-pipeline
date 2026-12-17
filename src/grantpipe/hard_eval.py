@@ -15,9 +15,11 @@ from typing import Any
 from grantpipe.dedup import (
     _blocking_keys,
     blocking_keys_v2,
+    blocking_keys_v3,
     deduplicate_grants,
     deduplicate_grants_v1,
     deduplicate_grants_v2,
+    deduplicate_grants_v3,
 )
 from grantpipe.models import NormalizedGrant
 
@@ -323,7 +325,6 @@ def compute_blocking_stats(dataset: HardDedupDataset) -> dict[str, Any]:
         "blocking_recall": round(found_in_blocking / max(len(true_pairs), 1), 4),
     }
 
-
 def cluster_f1_bootstrap_ci(
     cluster_ids: list[str],
     true_pairs: set[tuple[int, int]],
@@ -381,12 +382,22 @@ def evaluate_hard_dedup_version(
     threshold: float,
     version: str = "v2",
     review_threshold: float = 0.68,
+    max_block_size: int = 80,
 ) -> dict[str, Any]:
-    """Evaluate v1 or v2 deduplication on a HardDedupDataset."""
+    """Evaluate v1, v2, or v3 deduplication on a HardDedupDataset."""
     review_queue_size = 0
     if version == "v1":
         thresh = threshold * 100.0 if threshold <= 1.0 else threshold
         _, clusters = deduplicate_grants_v1(dataset.records, fuzzy_threshold=thresh)
+    elif version == "v3":
+        thresh = threshold / 100.0 if threshold > 1.0 else threshold
+        _, clusters, review_q = deduplicate_grants_v3(
+            dataset.records,
+            merge_threshold=thresh,
+            review_threshold=review_threshold,
+            max_block_size=max_block_size,
+        )
+        review_queue_size = len(review_q)
     else:
         thresh = threshold / 100.0 if threshold > 1.0 else threshold
         _, clusters, review_q = deduplicate_grants_v2(
@@ -447,6 +458,7 @@ def evaluate_hard_dedup_version(
         "recall_ci": wilson_ci(tp, tp + fn),
         "f1": round(f1, 4),
         "f1_ci": f1_ci,
+        "expected_cost": 5 * fp + fn,
         "review_queue_size": review_queue_size,
         "hard_negative_false_merges": hn_false_merges,
         "hard_negative_total": hn_total,
@@ -877,6 +889,200 @@ def compute_blocking_stats_v2(dataset: HardDedupDataset) -> dict[str, Any]:
     n = len(dataset.records)
     all_pairs = n * (n - 1) // 2
     return {
+        "n_records": n,
+        "candidate_comparisons": len(candidate_pairs),
+        "all_pairs": all_pairs,
+        "reduction_ratio": round(1.0 - (len(candidate_pairs) / max(all_pairs, 1)), 4),
+        "true_pairs_total": len(true_pairs),
+        "true_pairs_in_blocks": found_in_blocking,
+        "blocking_recall": round(found_in_blocking / max(len(true_pairs), 1), 4),
+    }
+
+
+_UNSEEN_FUNDER_ALIASES_V3: list[tuple[str, str]] = [
+    ("National Institutes of Health", "NIH"),
+    ("Department of Energy", "DOE"),
+    ("United Nations Development Programme", "UNDP"),
+    ("Economic and Social Research Council", "ESRC"),
+    ("National Oceanic and Atmospheric Administration", "NOAA"),
+    ("Commonwealth Scientific and Industrial Research", "CSIRO"),
+]
+
+
+def generate_hard_dedup_dataset_v3(
+    *,
+    seed: int = 4040,
+    n_clusters: int = 96,
+    n_hard_negatives: int = 60,
+) -> HardDedupDataset:
+    """Generate TEST v3 with disjoint unseen funder aliases and seen aliases."""
+    rng = random.Random(seed)
+    records: list[NormalizedGrant] = []
+    cluster_ids: list[str] = []
+    pair_operators: dict[tuple[int, int], str] = {}
+    hard_negative_pairs: list[tuple[int, int, str]] = []
+
+    all_funders = _FUNDER_ALIASES + _UNSEEN_FUNDER_ALIASES_V3
+    seen_set = {a for _, a in _FUNDER_ALIASES} | {f for f, _ in _FUNDER_ALIASES}
+
+    for cid in range(n_clusters):
+        topic = _TOPICS[cid % len(_TOPICS)]
+        noun = _NOUNS[(cid // len(_TOPICS)) % len(_NOUNS)]
+        full_funder, alias_funder = all_funders[(cid * 5 + 1) % len(all_funders)]
+        yr_suffix = " 2027" if (cid % 3 == 0) else ""
+        base_title = f"{topic} {noun} Scheme{yr_suffix}"
+        base_dl = f"2027-{(cid % 9) + 1:02d}-{(cid % 20) + 5:02d}"
+        op = _NOISE_OPERATORS_V2[cid % len(_NOISE_OPERATORS_V2)]
+
+        if op == "funder_alias":
+            noisy_title, noisy_funder, noisy_dl, noisy_curr = (
+                base_title,
+                alias_funder,
+                base_dl,
+                "USD",
+            )
+            op_tag = "funder_alias_seen" if alias_funder in seen_set else "funder_alias_unseen"
+        else:
+            noisy_title, noisy_funder, noisy_dl, noisy_curr = _apply_noise_v2(
+                base_title, full_funder, base_dl, op, rng
+            )
+            if op == "two_digit_year":
+                base_title = f"{base_title} 2026"
+            op_tag = op
+
+        i1 = len(records)
+        u1 = f"https://src1-v3.fixture.local/g/{seed}-{cid}"
+        records.append(
+            NormalizedGrant(
+                source="v3_src1",
+                source_url=u1,
+                canonical_url=u1,
+                fetched_at="2026-02-01T00:00:00Z",
+                content_hash=hashlib.sha256(u1.encode()).hexdigest(),
+                title=base_title,
+                funder=full_funder,
+                description="Synthetic v3 grant A.",
+                amount_min=50000.0,
+                amount_max=200000.0,
+                currency="USD",
+                deadline=base_dl,
+                posted_date="2026-01-01",
+            )
+        )
+        cluster_ids.append(f"dupv3-{cid}")
+
+        i2 = len(records)
+        u2 = f"https://src2-v3.fixture.local/g/{seed}-{cid}"
+        records.append(
+            NormalizedGrant(
+                source="v3_src2",
+                source_url=u2,
+                canonical_url=u2,
+                fetched_at="2026-02-01T00:00:00Z",
+                content_hash=hashlib.sha256(u2.encode()).hexdigest(),
+                title=noisy_title,
+                funder=noisy_funder,
+                description="Synthetic v3 grant B.",
+                amount_min=60000.0,
+                amount_max=180000.0,
+                currency=noisy_curr,
+                deadline=noisy_dl,
+                posted_date="2026-01-01",
+            )
+        )
+        cluster_ids.append(f"dupv3-{cid}")
+        pair_operators[(i1, i2)] = op_tag
+
+    for hid in range(n_hard_negatives):
+        topic = _TOPICS[hid % len(_TOPICS)]
+        funder = all_funders[hid % len(all_funders)][0]
+        dl = f"2027-{(hid % 9) + 1:02d}-15"
+        kind = ["same_funder_diff_programme", "same_title_diff_year", "templated_year_title"][
+            hid % 3
+        ]
+        if kind == "same_funder_diff_programme":
+            t1 = f"{topic} Research Initiative 2027"
+            t2 = f"{_TOPICS[(hid + 3) % len(_TOPICS)]} Fellowship 2027"
+        elif kind == "same_title_diff_year":
+            t1 = f"{topic} Infrastructure Award 2026"
+            t2 = f"{topic} Infrastructure Award 2027"
+        else:
+            t1 = f"{topic} Track {hid + 1} 2027"
+            t2 = f"{topic} Track {hid + 2} 2027"
+
+        i1 = len(records)
+        u1 = f"https://hn1-v3.fixture.local/g/{seed}-{hid}"
+        records.append(
+            NormalizedGrant(
+                source="v3_hn1",
+                source_url=u1,
+                canonical_url=u1,
+                fetched_at="2026-02-01T00:00:00Z",
+                content_hash=hashlib.sha256(u1.encode()).hexdigest(),
+                title=t1,
+                funder=funder,
+                description="Hard negative v3 A.",
+                deadline=dl,
+                posted_date="2026-01-01",
+            )
+        )
+        cluster_ids.append(f"hnv3-{hid}-a")
+        i2 = len(records)
+        u2 = f"https://hn2-v3.fixture.local/g/{seed}-{hid}"
+        records.append(
+            NormalizedGrant(
+                source="v3_hn2",
+                source_url=u2,
+                canonical_url=u2,
+                fetched_at="2026-02-01T00:00:00Z",
+                content_hash=hashlib.sha256(u2.encode()).hexdigest(),
+                title=t2,
+                funder=funder,
+                description="Hard negative v3 B.",
+                deadline=dl,
+                posted_date="2026-01-01",
+            )
+        )
+        cluster_ids.append(f"hnv3-{hid}-b")
+        hard_negative_pairs.append((i1, i2, kind))
+
+    serialized = json.dumps([r.model_dump(mode="json") for r in records], sort_keys=True)
+    sha256 = hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+    return HardDedupDataset(
+        records=records,
+        cluster_ids=cluster_ids,
+        pair_operators=pair_operators,
+        hard_negative_pairs=hard_negative_pairs,
+        sha256=sha256,
+    )
+
+
+def compute_blocking_stats_v3(
+    dataset: HardDedupDataset, max_block_size: int = 80
+) -> dict[str, Any]:
+    """Measure bounded v3 blocking candidate comparisons vs all-pairs and blocking recall."""
+    blocks: dict[str, list[int]] = defaultdict(list)
+    for idx, g in enumerate(dataset.records):
+        for k in blocking_keys_v3(g):
+            blocks[k].append(idx)
+
+    cap = max(2, max_block_size)
+    candidate_pairs: set[tuple[int, int]] = set()
+    for idxs in blocks.values():
+        m = len(idxs)
+        if m < 2:
+            continue
+        for i_pos in range(m):
+            for j_pos in range(i_pos + 1, min(m, i_pos + cap)):
+                a, b = idxs[i_pos], idxs[j_pos]
+                candidate_pairs.add((a, b) if a < b else (b, a))
+
+    true_pairs = set(dataset.pair_operators.keys())
+    found_in_blocking = sum(1 for p in true_pairs if p in candidate_pairs)
+    n = len(dataset.records)
+    all_pairs = n * (n - 1) // 2
+    return {
+        "max_block_size": max_block_size,
         "n_records": n,
         "candidate_comparisons": len(candidate_pairs),
         "all_pairs": all_pairs,
