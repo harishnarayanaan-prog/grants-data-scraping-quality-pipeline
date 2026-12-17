@@ -29,7 +29,7 @@ uvicorn grantpipe.api:app --reload
 - **Tests**: `pytest --cov=grantpipe --cov-report=term-missing` -> **59 passed**, **94% coverage** (mocked HTTP transport, fake clock/sleeper).
 - **Lint**: `ruff check .` -> **0 errors**.
 - **Synthetic Dedup Evaluation (Easy Baseline, *synthetic*)**: Held-out F1 = `1.0000` on the original easy set.
-- **Harder Dedup v2 (`grantpipe.hard_eval`, *synthetic*, locked TEST v2 `seed=3030`)**: At DEV-selected threshold `0.82`, v2 improves Recall from `0.8250` to **`1.0000`** (`80/80`), F1 from `0.5867` `[0.5000, 0.6638]` to **`0.6452`** `[0.5612, 0.7243]`, blocking recall from `0.9125` to **`1.0000`**, and cuts hard-negative false merges from `33/50` (`66.0%`) to **`4/50` (`8.0%`)** (with `139` borderline pairs routed to `needs_review`). All numbers are synthetic; no live scraping was performed.
+- **Harder Dedup v3 (`grantpipe.hard_eval`, *synthetic*, locked TEST v3 `seed=4040`)**: At cost-optimal DEV threshold `0.92` (`5*FP + FN`), v3 cuts expected cost from `617` (v1) and `248` (v2) to **`169`**, raises F1 to **`0.8093`** `[0.7539, 0.8547]` with `0/60` hard-negative false merges, achieves **`1.0000` (`8/8`)** recall on **unseen** funder aliases (`0/8` for v1/v2), and scales `20k` records in **`7.49 s`** (`995,751` candidate pairs) and `50k` in `22.21 s`. All numbers are synthetic; no live scraping was performed or verified.
 - **Trickier Fixture Parsing (*synthetic*, 3 pages / 24 fields)**: `18 / 24` (`0.7500`, Wilson 95% CI `[0.5510, 0.8800]`), `1` missing-link failure. See [Data Quality & Evaluation](docs/data_quality.md).
 
 ## Documentation

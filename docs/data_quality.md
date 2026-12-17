@@ -155,3 +155,57 @@
 | `1,000` | `12,370` | `499,500` | `0.3401` | `352` | `2,518` |
 | `5,000` | `319,884` | `12,497,500` | `5.3194` | `876` | `32,161` |
 | `20,000` | `5,154,054` | `199,990,000` | `67.859` | `3,374` | `361,675` |
+
+---
+
+## Pre-Registered Dedup v3 Protocol (`grantpipe.hard_eval` v3)
+
+> **Pre-Registration Notice**: Written before running `TEST v3`. All records are **100% synthetic**; no live scraping was performed or verified.
+
+- **DEV Set**: All previously seen sets (`seed=101`, `seed=2026`, `seed=3030`).
+- **Cost Ratio**: A wrong merge (`FP`) costs **5×** a missed merge (`FN`) because false merges corrupt canonical grant records and merge distinct funding opportunities, whereas a missed merge preserves both records (`expected_cost = 5 * FP + 1 * FN`). `merge_threshold` and `review_threshold` are chosen on DEV by minimizing expected cost.
+- **Alias Generalization**: `_FUNDER_ALIAS_MAP` contains only DEV-visible aliases plus documented rule-based initials/acronym matching (`_funder_acronym_key`). `TEST v3` (`seed=4040`) uses a **disjoint** set of unseen funder aliases (`NIH`, `DOE`, `UNDP`, `ESRC`, `NOAA`, `CSIRO`) alongside seen aliases (`NSF`, `ERC`, `BMGF`) to measure seen vs. unseen `funder_alias` recall separately.
+- **Blocking v3**: Bounded block size (`max_block_size=80` default; trade-off table over `{20, 40, 80, 160}`) using acronym-normalized funder+YM+title key and sorted-title-token keys. Target: `< 1M` candidate pairs and `< 20 s` at `20k` records (plus `50k` scaling point).
+
+### TEST v2 False-Positive Diagnosis (`seed=3030`, Before v3 Changes)
+
+- **Predicted Merge Definitions**:
+  - `auto_merge_only` (`t=0.82`): `TP=80, FP=88, FN=0` -> Precision `0.4762`, Recall `1.0000`.
+  - `auto_merge_plus_review` (`t>=0.68`): `TP=80, FP=223, FN=0` -> Precision `0.2640`, Recall `1.0000`.
+- **Where the 88 auto-merge false positives came from**:
+  - `56` `cross_cluster:same_funder_and_topic` (distinct clusters sharing topic+funder with different nouns)
+  - `28` `cross_cluster:same_funder_diff_programme`
+  - `4` `hard_negative:same_title_diff_year`
+
+### Locked TEST v3 Results (`seed=4040`, Synthetic, Evaluated Once)
+
+- **Locked TEST v3 SHA-256** (`312` records, `96` true pairs, `60` hard negatives): `d88cc8d6b70e0e650f13caabaee37139c7fcbc622d040309b43254bf3c60b2a2`
+- **DEV-Selected v3 Threshold**: `0.92` (`review_threshold=0.74`, minimizing `expected_cost = 5*FP + FN` on DEV `101, 2026, 3030`; DEV cost `118`).
+
+| Metric | v1 (`t=90.0`) | v2 (`t=0.82`) | v3 (`t=0.92`) |
+|---|---:|---:|---:|
+| **Precision (Wilson 95% CI)** | `0.3970` `[0.3316, 0.4663]` | `0.5714` `[0.4958, 0.6438]` | **`0.7311`** `[0.6451, 0.8026]` |
+| **Recall (Wilson 95% CI)** | `0.8229` `[0.7346, 0.8864]` | **`1.0000`** `[0.9615, 1.0000]` | `0.9062` `[0.8313, 0.9499]` |
+| **F1 (Cluster Bootstrap 95% CI)** | `0.5356` `[0.4607, 0.6069]` | `0.7273` `[0.6596, 0.7862]` | **`0.8093`** `[0.7539, 0.8547]` |
+| **Expected Cost (`5*FP + FN`)** | `617` | `248` | **`169`** |
+| **Hard-Neg False Merges** | `40 / 60` (`66.7%`) | **`0 / 60` (`0.0%`)** | **`0 / 60` (`0.0%`)** |
+| **Review Queue Size** | `0` | `80` | `110` |
+| **Unseen `funder_alias` Recall** | `0.0000` (`0/8`) | `0.0000` (`0/8`) | **`1.0000` (`8/8`)** |
+
+#### Blocking Trade-Off Table on TEST v3 (`deduplicate_grants_v3`)
+
+| `max_block_size` | Candidate Pairs | Blocking Recall | F1 | Expected Cost |
+|---:|---:|---:|---:|---:|
+| `10` | `577` | `0.9062` | `0.8093` | `169` |
+| `20` (default) | `577` | `0.9062` | `0.8093` | `169` |
+| `40` | `577` | `0.9062` | `0.8093` | `169` |
+| `80` | `577` | `0.9062` | `0.8093` | `169` |
+
+#### Scaling Benchmark (`deduplicate_grants_v3`, `max_block_size=20`, Synthetic)
+
+| Records ($N$) | Candidate Upper Bound | All-Pairs $N(N-1)/2$ | Runtime (s) | Canonical Clusters | Review Queue |
+|---:|---:|---:|---:|---:|---:|
+| `1,000` | `13,650` | `499,500` | `0.2156` | `482` | `1,032` |
+| `5,000` | `183,349` | `12,497,500` | `1.4336` | `2,169` | `23,707` |
+| `20,000` | `995,751` | `199,990,000` | `7.4947` | `4,884` | `177,600` |
+| `50,000` | `2,700,828` | `1,249,975,000` | `22.2075` | `9,901` | `528,741` |
